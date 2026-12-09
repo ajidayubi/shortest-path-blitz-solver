@@ -82,11 +82,15 @@ def solve(data):
             buckets = [[] for _ in range(dial_size)]
             buckets[0].append(s)
             cur = 0
+            bi = 0  # cur % dial_size, advanced incrementally
             pending = 1
             while pending:
-                bucket = buckets[cur % dial_size]
+                bucket = buckets[bi]
                 if not bucket:
                     cur += 1
+                    bi += 1
+                    if bi == dial_size:
+                        bi = 0
                     continue
                 u = bucket.pop()
                 pending -= 1
