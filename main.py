@@ -1,176 +1,165 @@
-#!/usr/bin/env python3
-"""Exact single-source shortest paths for large sparse directed graphs.
+"""Exact shortest-path solver for Shortest Path Blitz (make.fun).
 
-Grading contract (make.fun rules): the case is the only file in /input,
-named <id>.in, and answers go to /output/<id>.out; stdin is closed and
-stdout is not read. A stdin/stdout fallback remains for local runs.
+Reads one case from /input/<id>.in and writes answers to /output/<id>.out
+(stdin/stdout fallback for local runs). Input: N M Q, then M directed edges
+u v w (0 <= w <= 10^12), then Q queries s t. Output: exact least total
+weight per query, or -1 when unreachable; integer arithmetic throughout.
 
-Input: "N M Q", then M lines "u v w" (directed edge, 0 <= w <= 10**12),
-then Q lines "s t". Output: Q lines, the exact least total weight from
-s to t, or -1 when t is unreachable. Path totals can pass 2**53, so all
-arithmetic stays in exact Python integers.
-
-Method, chosen for least CPU time at the stated bounds (N <= 25,000,
-M <= 60,000, Q <= 50,000, total reach over distinct sources <= 160,000):
-
-* Parse every integer in C with map(int, data.split()).
-* Store each edge packed into one int, (w << 15) | v, in a per-node
-  list; node ids fit in 15 bits because N <= 25,000 < 32,768.
-* Group queries by source, then by target with their output indexes,
-  so repeated pairs share one search and one rendered answer string.
-* Run one Dijkstra per distinct source (never per query), with heap
-  keys packed as (dist << 15) | node so the C heap compares plain
-  ints. A search stops as soon as every distinct target it owes has
-  been settled, and a touched list resets the shared distance array
-  in time proportional to the reach instead of N per source.
-* When every edge weight is at most 64 and the graph is dense enough
-  that distances stay short (M >= 2N, the many-ties shape), a
-  circular-bucket Dial search replaces the heap: bucket (dist mod
-  (max_w + 1)) is a plain list used as a stack, which is exact
-  because queued distances always lie within [cur, cur + max_w].
-  A cheap sample of the weights decides whether the full max scan
-  is worth running at all.
+Method: C-scanner integer parsing for large inputs, edges packed into
+single ints (weight in the high bits, target node in the low 15 bits),
+queries grouped by source, one Dijkstra per distinct source with packed
+heap keys and early stop once every owed target is settled, a circular
+Dial bucket queue when every weight is tiny, and distance arrays either
+fresh per source or reset through a touched list when there are many
+sources on a large graph.
 """
 
-import os
-import sys
 from heapq import heappop, heappush
+from os import listdir
+from sys import stdin, stdout
 
-INF = 1 << 62
+_TAB = bytes.maketrans(b" \n\t\r", b",,,,")
+
+
+def _parse(data):
+    if len(data) > 8192:
+        # The stdlib JSON C scanner turns the whole case into a list of
+        # ints faster than split+map; spaces/newlines become commas.
+        import _json
+
+        class _Ctx:
+            pass
+
+        ctx = _Ctx()
+        ctx.object_hook = None
+        ctx.object_pairs_hook = None
+        ctx.parse_int = int
+        ctx.parse_float = float
+        ctx.parse_constant = lambda x: 0
+        ctx.strict = True
+        ctx.memo = {}
+        scan = _json.make_scanner(ctx)
+        tail = "0]" if data[-1:] in b" \n\t\r" else ",0]"
+        return scan("[" + data.translate(_TAB).decode() + tail, 0)[0]
+    return list(map(int, data.split()))
 
 
 def solve(data):
-    nums = list(map(int, data.split()))
+    nums = _parse(data)
     n, m, q = nums[0], nums[1], nums[2]
+    e = 3 + 3 * m
+    us = nums[3:e:3]
+    vs = nums[4:e:3]
+    ws = nums[5:e:3]
     adj = [[] for _ in range(n)]
-    end = 3 + 3 * m
-    i = 3
-    while i < end:
-        adj[nums[i]].append((nums[i + 2] << 15) | nums[i + 1])
-        i += 3
-
+    # Self-loops need no filter: with w >= 0 they never improve a distance.
+    [adj[u].append((w << 15) | v) for u, v, w in zip(us, vs, ws)]
+    # Exact max weight only matters for the Dial decision; sample first.
+    max_w = max(ws) if ws and max(ws[::64]) <= 128 else 129
     groups = {}
-    for idx in range(q):
-        s = nums[end + 2 * idx]
-        t = nums[end + 2 * idx + 1]
+    for i, (s, t) in enumerate(zip(nums[e:e + 2 * q:2], nums[e + 1:e + 2 * q:2])):
         g = groups.get(s)
         if g is None:
-            groups[s] = g = {}
-        lst = g.get(t)
-        if lst is None:
-            g[t] = [idx]
+            groups[s] = g = ([], [])
+        g[0].append(t)
+        g[1].append(i)
+    ans = [0] * q
+    inf = 1 << 62
+    dial = 0 < max_w <= 128 and n * max_w <= 2000000
+    fresh = n * len(groups) <= 250000
+    dist = [inf] * n
+    for s, (ts, idxs) in groups.items():
+        if fresh:
+            dist = [inf] * n
+            touched = None
         else:
-            lst.append(idx)
-
-    # Dial is only a win for tiny weights on a dense-enough graph;
-    # sample first so large-weight cases skip the full scan.
-    dial_size = 0
-    if m >= 2 * n and m:
-        if max(nums[5:min(end, 6005):3]) <= 64:
-            max_w = max(nums[5:end:3])
-            if max_w <= 64:
-                dial_size = max_w + 1
-
-    ans = [""] * q
-    dist = [INF] * n
-    pop, push = heappop, heappush
-    for s, targets in groups.items():
-        remaining = set(targets)
-        touched = [s]
+            touched = [s]
         dist[s] = 0
-        if dial_size:
-            buckets = [[] for _ in range(dial_size)]
+        state = bytearray(n)  # 0 unseen, 1 owed target, +2 once settled
+        need = 0
+        for t in ts:
+            if not state[t]:
+                state[t] = 1
+                need += 1
+        if dial:
+            width = max_w + 1
+            buckets = [[] for _ in range(width)]
             buckets[0].append(s)
+            queued = 1
             cur = 0
-            bi = 0  # cur % dial_size, advanced incrementally
-            pending = 1
-            while pending:
-                bucket = buckets[bi]
+            while queued:
+                bucket = buckets[cur % width]
                 if not bucket:
                     cur += 1
-                    bi += 1
-                    if bi == dial_size:
-                        bi = 0
                     continue
                 u = bucket.pop()
-                pending -= 1
-                if dist[u] != cur:
+                queued -= 1
+                x = state[u]
+                if x >= 2 or dist[u] != cur:
                     continue
-                if u in remaining:
-                    remaining.discard(u)
-                    if not remaining:
+                state[u] = x + 2
+                if x:
+                    need -= 1
+                    if need == 0:
                         break
-                for e in adj[u]:
-                    v = e & 32767
-                    nd = cur + (e >> 15)
+                for ed in adj[u]:
+                    v = ed & 32767
+                    nd = cur + (ed >> 15)
                     if nd < dist[v]:
-                        if dist[v] == INF:
+                        if touched is not None and dist[v] == inf:
                             touched.append(v)
                         dist[v] = nd
-                        buckets[nd % dial_size].append(v)
-                        pending += 1
+                        buckets[nd % width].append(v)
+                        queued += 1
         else:
             heap = [s]
-            while heap:
-                key = pop(heap)
-                u = key & 32767
-                d = key >> 15
-                if d != dist[u]:
-                    continue
-                if u in remaining:
-                    remaining.discard(u)
-                    if not remaining:
-                        break
-                for e in adj[u]:
-                    v = e & 32767
-                    nd = d + (e >> 15)
-                    if nd < dist[v]:
-                        if dist[v] == INF:
-                            touched.append(v)
-                        dist[v] = nd
-                        push(heap, (nd << 15) | v)
-        for t, idxs in targets.items():
-            a = dist[t]
-            txt = "-1" if a == INF else str(a)
-            for idx in idxs:
-                ans[idx] = txt
-        for v in touched:
-            dist[v] = INF
-    return ("\n".join(ans) + "\n").encode()
+            try:
+                while True:
+                    key = heappop(heap)
+                    u = key & 32767
+                    x = state[u]
+                    if x >= 2:
+                        continue
+                    state[u] = x + 2
+                    if x:
+                        need -= 1
+                        if need == 0:
+                            break
+                    d = key >> 15
+                    for ed in adj[u]:
+                        v = ed & 32767
+                        nd = d + (ed >> 15)
+                        if nd < dist[v]:
+                            if touched is not None and dist[v] == inf:
+                                touched.append(v)
+                            dist[v] = nd
+                            heappush(heap, (nd << 15) | v)
+            except IndexError:
+                pass
+        for t, i in zip(ts, idxs):
+            dv = dist[t]
+            ans[i] = dv if dv != inf else -1
+        if touched is not None:
+            for x in touched:
+                dist[x] = inf
+    return "\n".join(map(str, ans)) + "\n"
 
 
 def main():
-    argv = sys.argv
-    if len(argv) == 3 and argv[1].endswith(".in"):
-        with open(argv[1], "rb") as fh:
-            out = solve(fh.read())
-        with open(argv[2], "wb") as fh:
-            fh.write(out)
-        return
     try:
-        names = os.listdir("/input")
+        names = listdir("/input")
     except OSError:
         names = []
-    case = None
-    for name in names:
-        if name.endswith(".in"):
-            case = name
-            break
-    if case is None:
-        sys.stdout.buffer.write(solve(sys.stdin.buffer.read()))
-        return
-    with open("/input/" + case, "rb") as fh:
-        out = solve(fh.read())
-    os.makedirs("/output", exist_ok=True)
-    fd = os.open("/output/" + case[:-3] + ".out",
-                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    try:
-        view = memoryview(out)
-        while view:
-            view = view[os.write(fd, view):]
-    finally:
-        os.close(fd)
-    os._exit(0)
+    if names:
+        name = names[0]
+        with open("/input/" + name, "rb") as f:
+            data = f.read()
+        out = solve(data)
+        stem = name[:-3] if name.endswith(".in") else name
+        with open("/output/" + stem + ".out", "w") as f:
+            f.write(out)
+    else:
+        stdout.write(solve(stdin.buffer.read()))
 
 
 if __name__ == "__main__":
